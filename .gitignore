@@ -1,0 +1,10 @@
+/target
+/dist
+/models
+*.wav
+*.html.tmp
+# 会議データと秘密情報は絶対にコミットしない
+/meetings
+*.recovery
+.env
+.env.*

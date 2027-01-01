@@ -1,0 +1,4 @@
+# sherpa-onnx の配布ライブラリが静的CRT(/MT)のため、アプリ側も合わせる。
+# 利用者のPCにVC++再頒布パッケージを求めない効果もある。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
