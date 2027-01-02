@@ -12,7 +12,7 @@ fn main() {
     let c = ctl.clone();
     let t = std::thread::spawn(move || {
         let mut all = vec![];
-        audio::capture(source, None, c, Instant::now(), |x| all.extend_from_slice(x), |s| println!("状態 {s:?}")).unwrap();
+        audio::capture(source, None, c, Instant::now(), |x| if let audio::Sound::Samples(x) = x { all.extend_from_slice(x) }, |s| println!("状態 {s:?}")).unwrap();
         all
     });
     std::thread::sleep(Duration::from_secs(secs));

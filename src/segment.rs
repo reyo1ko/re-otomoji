@@ -120,6 +120,17 @@ mod tests {
     }
 
     #[test]
+    fn time_moves_on_after_a_gap() {
+        let mut s = Segmenter::new();
+        feed(&mut s, 2.0, 0.5, true);
+        assert!(s.finish().is_some());
+        s.skip(100 * RATE as u64);
+        feed(&mut s, 1.0, 0.5, true);
+        let (start, _) = s.current().unwrap();
+        assert!((101 * RATE as u64..=102 * RATE as u64).contains(&start), "{start}");
+    }
+
+    #[test]
     fn segment_includes_preroll() {
         let mut s = Segmenter::new();
         feed(&mut s, 2.0, 0.0, false);

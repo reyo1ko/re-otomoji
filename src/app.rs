@@ -7,12 +7,13 @@ use crate::{
     model::{Action, Decision, Meeting, Question, Source, SpeakerId, TopicStatus, clock},
     models::Models,
     secret,
-    store::{Mode, Settings, Store},
+    store::{Mode, Settings, Store, Theme},
 };
 use anyhow::Result;
 use crossbeam_channel::{Receiver, bounded};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, Stroke, TextEdit, Ui, vec2};
 use std::{
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
@@ -51,7 +52,10 @@ pub struct App {
     outs: Vec<DeviceInfo>,
     phase: Phase,
     meeting: Meeting,
-    recovery: Option<Meeting>,
+    /// 前回保存されなかった会議。
+    recovery: Vec<Meeting>,
+    /// まとめた話者 (元→先)。まとめる前に認識が始まっていた発言にも当てはめる。
+    merged: BTreeMap<SpeakerId, SpeakerId>,
     engine: Option<Engine>,
     started: Instant,
     partial: [(u64, String); 2],
@@ -70,6 +74,8 @@ pub struct App {
     unsaved: bool,
     last_autosave: Instant,
     show_all: bool,
+    /// 発言ごとの表示の高さ(番号→幅, 高さ)。画面の外の発言は描かずに場所だけ空ける。
+    heights: HashMap<u64, (f32, f32)>,
     dialog: Option<Dialog>,
     notice: Option<(String, bool)>,
     saved_path: Option<PathBuf>,
@@ -159,7 +165,8 @@ impl App {
         let c = ctx.clone();
         let now = Instant::now();
         let mut app = Self {
-            recovery: store.load_recovery(),
+            recovery: store.load_recoveries(),
+            merged: Default::default(),
             saved_settings: serde_json::to_string(&settings)?,
             store,
             settings,
@@ -186,6 +193,7 @@ impl App {
             unsaved: false,
             last_autosave: now,
             show_all: false,
+            heights: Default::default(),
             dialog: None,
             notice: None,
             saved_path: None,
@@ -193,18 +201,13 @@ impl App {
         };
         app.refresh_devices();
         app.apply_level(ctx);
+        app.apply_theme(ctx);
         Ok(app)
     }
 
     fn refresh_devices(&mut self) {
         self.mics = audio::devices(Source::Mic).unwrap_or_default();
         self.outs = audio::devices(Source::Pc).unwrap_or_default();
-        // 取り外されたデバイスが選ばれたままなら既定に戻す。
-        for (sel, list) in [(&mut self.settings.mic, &self.mics), (&mut self.settings.pc, &self.outs)] {
-            if sel.as_ref().is_some_and(|s| !list.iter().any(|d| d.id == *s)) {
-                *sel = None;
-            }
-        }
     }
 
     fn apply_level(&self, ctx: &egui::Context) {
@@ -212,14 +215,54 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(l));
     }
 
+    /// 画面とウィンドウ枠の色。Windowsの設定には従わず、利用者の選択に合わせる。
+    fn apply_theme(&self, ctx: &egui::Context) {
+        let (t, w) = match self.settings.theme {
+            Theme::Light => (egui::Theme::Light, egui::SystemTheme::Light),
+            Theme::Dark => (egui::Theme::Dark, egui::SystemTheme::Dark),
+        };
+        if ctx.theme() != t || ctx.options(|o| o.theme_preference) != t.into() {
+            ctx.set_theme(t);
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(w));
+        }
+    }
+
+    fn theme_ui(&mut self, ui: &mut Ui) {
+        let (next, label) = match self.settings.theme {
+            Theme::Light => (Theme::Dark, "ダークにする"),
+            Theme::Dark => (Theme::Light, "ホワイトにする"),
+        };
+        if ui.button(label).on_hover_text("画面の色を切り替えます").clicked() {
+            self.settings.theme = next;
+            self.apply_theme(ui.ctx());
+        }
+    }
+
+    fn resolve(&self, mut id: SpeakerId) -> SpeakerId {
+        while let Some(to) = self.merged.get(&id) {
+            id = *to;
+        }
+        id
+    }
+
+    fn merge(&mut self, from: SpeakerId, to: SpeakerId) {
+        let (from, to) = (self.resolve(from), self.resolve(to));
+        if from != to {
+            self.merged.insert(from, to);
+            self.meeting.merge_speaker(from, to);
+            self.touch();
+        }
+    }
+
     // ---- 会議の進行 ----
 
     fn start(&mut self, ctx: &egui::Context) {
         let Some((models, rec)) = self.rec.clone() else { return };
+        self.refresh_devices();
         let online = self.settings.mode == Mode::Online;
         let opt = Options {
-            mic: Some(self.settings.mic.clone()),
-            pc: online.then(|| self.settings.pc.clone()),
+            mic: Some(connected(&self.settings.mic, &self.mics)),
+            pc: online.then(|| connected(&self.settings.pc, &self.outs)),
             split_mic: !online || self.settings.split_mic,
             max_speakers: self.settings.max_speakers,
             threads: threads(),
@@ -239,6 +282,8 @@ impl App {
     fn reset_meeting(&mut self) {
         self.meeting = Meeting::new();
         self.generation += 1;
+        self.analyzer.current.store(self.generation, Relaxed);
+        self.merged.clear();
         self.partial = Default::default();
         self.device_status = Default::default();
         self.fresh = 0;
@@ -250,6 +295,7 @@ impl App {
         self.dirty = false;
         self.unsaved = false;
         self.show_all = false;
+        self.heights.clear();
         self.notice = None;
         self.saved_path = None;
     }
@@ -271,7 +317,8 @@ impl App {
         for e in events {
             match e {
                 Event::Partial { source, start_ms, text } => self.partial[source as usize] = (start_ms, text),
-                Event::Final(u) => {
+                Event::Final(mut u) => {
+                    u.speaker = self.resolve(u.speaker);
                     self.fresh += u.text.chars().count();
                     self.meeting.insert(u);
                     self.touch();
@@ -280,14 +327,15 @@ impl App {
                     self.meeting.utterances.retain(|u| u.id != id);
                     self.touch();
                 }
-                Event::Merge(a, b) => {
-                    self.meeting.merge_speaker(a, b);
-                    self.touch();
-                }
+                Event::Merge(a, b) => self.merge(a, b),
                 Event::Status(s, t) => self.device_status[s as usize] = t,
                 Event::Fatal(t) => self.notice = Some((t, true)),
                 Event::Finished => self.finished(),
             }
+        }
+        if self.engine.as_ref().is_some_and(|e| e.is_dead()) {
+            self.finished();
+            self.notice = Some(("文字起こしが途中で止まったため、会議を終了しました。ここまでの内容は保存できます。".into(), true));
         }
         let generation = self.generation;
         let replies: Vec<_> = self.analyzer.replies.try_iter().filter(|r| r.generation == generation).collect();
@@ -303,7 +351,7 @@ impl App {
                 }
                 Err(f) => {
                     self.failures += 1;
-                    let wait = (self.settings.interval_secs << self.failures.min(4)).min(300);
+                    let wait = (self.settings.interval_secs << self.failures.min(4)).min(300).max(self.settings.interval_secs);
                     self.next_request = Instant::now() + Duration::from_secs(wait);
                     self.fresh = self.fresh.max(1);
                     // 仕上げは利用者が待っているので、自動では繰り返さず再実行ボタンに任せる。
@@ -323,8 +371,11 @@ impl App {
         if now != self.saved_settings && self.store.save_settings(&self.settings).is_ok() {
             self.saved_settings = now;
         }
-        if self.phase != Phase::Setup || self.loading.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(200));
+        match self.phase {
+            Phase::Live | Phase::Ending => ctx.request_repaint_after(Duration::from_millis(200)),
+            // 自動保存のためだけに起きる。
+            Phase::Ended => ctx.request_repaint_after(Duration::from_secs(1)),
+            Phase::Setup => {}
         }
     }
 
@@ -372,10 +423,14 @@ impl App {
     fn finished(&mut self) {
         self.engine = None;
         self.partial = Default::default();
+        self.device_status = Default::default();
         self.meeting.ended_at = Some(chrono::Local::now());
         self.phase = Phase::Ended;
         self.want_final = true;
         self.show_all = true;
+        if matches!(self.dialog, Some(Dialog::Quit)) {
+            self.dialog = None;
+        }
     }
 
     fn save_minutes(&mut self) -> bool {
@@ -384,7 +439,7 @@ impl App {
                 self.saved_path = Some(p);
                 self.unsaved = false;
                 self.dirty = false;
-                if let Err(e) = self.store.clear_recovery() {
+                if let Err(e) = self.store.clear_recovery(&self.meeting) {
                     self.notice = Some((format!("自動保存データを消せませんでした: {e}"), true));
                 }
                 true
@@ -396,10 +451,16 @@ impl App {
         }
     }
 
+    fn open(&mut self, p: &std::path::Path) {
+        if !shell_open(p) {
+            self.notice = Some((format!("開けませんでした: {}", p.display()), true));
+        }
+    }
+
     fn discard(&mut self) {
         self.dirty = false;
         self.unsaved = false;
-        let _ = self.store.clear_recovery();
+        let _ = self.store.clear_recovery(&self.meeting);
         self.reset_meeting();
         self.phase = Phase::Setup;
         self.refresh_devices();
@@ -416,7 +477,10 @@ impl App {
                 ui.vertical(|ui| {
                     ui.set_width(w);
                     ui.add_space(20.0);
-                    ui.label(RichText::new("会議をはじめる").size(26.0).strong());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("会議をはじめる").size(26.0).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.theme_ui(ui));
+                    });
                     ui.add_space(8.0);
                     self.recovery_ui(ui, &p);
                     self.device_ui(ui, &p);
@@ -454,13 +518,16 @@ impl App {
     }
 
     fn recovery_ui(&mut self, ui: &mut Ui, p: &Palette) {
-        let Some(m) = &self.recovery else { return };
+        let Some(m) = self.recovery.last() else { return };
         let text = format!("保存していない会議があります({}、発言{}件)", m.started_at.format("%m/%d %H:%M"), m.utterances.len());
         egui::Frame::new().fill(p.soft).corner_radius(8).inner_margin(12).show(ui, |ui| {
             ui.label(text);
+            if self.recovery.len() > 1 {
+                ui.label(RichText::new(format!("ほかに{}件あります。新しいものから順に表示します。", self.recovery.len() - 1)).small().color(p.sub));
+            }
             ui.horizontal(|ui| {
                 if ui.button("復元する").clicked() {
-                    let m = self.recovery.take().unwrap();
+                    let Some(m) = self.recovery.pop() else { return };
                     self.reset_meeting();
                     self.meeting = m;
                     self.meeting.ended_at.get_or_insert_with(|| {
@@ -470,9 +537,11 @@ impl App {
                     self.show_all = true;
                     self.phase = Phase::Ended;
                 }
-                if ui.button("削除する").clicked() {
-                    self.recovery = None;
-                    let _ = self.store.clear_recovery();
+                if ui.button("削除する").clicked()
+                    && let Some(m) = self.recovery.pop()
+                    && let Err(e) = self.store.clear_recovery(&m)
+                {
+                    self.notice = Some((format!("自動保存データを消せませんでした: {e}"), true));
                 }
             });
         });
@@ -512,6 +581,10 @@ impl App {
             named(r.response, "参加者の数");
             ui.end_row();
         });
+        let lost = |s: &Option<String>, l: &[DeviceInfo]| s.is_some() && connected(s, l).is_none();
+        if lost(&self.settings.mic, &self.mics) || (self.settings.mode == Mode::Online && lost(&self.settings.pc, &self.outs)) {
+            ui.label(RichText::new("前回選んだデバイスが接続されていません。このまま始めると、Windowsの既定のデバイスを使います。").color(p.warn));
+        }
         if self.mics.is_empty() {
             ui.label(RichText::new("使えるマイクが見つかりません。接続してから「一覧を更新」を押してください。").color(p.warn));
         }
@@ -561,14 +634,7 @@ impl App {
             });
             ui.end_row();
             ui.label("モデル");
-            let m = &mut self.settings.claude_model;
-            let name = MODELS.iter().find(|x| x.0 == *m).map_or("", |x| x.1);
-            let r = egui::ComboBox::from_id_salt("model").selected_text(name).width(220.0).show_ui(ui, |ui| {
-                for (id, label) in MODELS {
-                    ui.selectable_value(m, id.to_string(), label);
-                }
-            });
-            named(r.response, "Claudeのモデル");
+            model_combo(ui, &mut self.settings.claude_model);
             ui.end_row();
             ui.label("更新の間隔");
             let s = &mut self.settings.interval_secs;
@@ -623,6 +689,7 @@ impl App {
                     if ui.toggle_value(&mut self.settings.always_on_top, "最前面").changed() {
                         self.apply_level(ui.ctx());
                     }
+                    self.theme_ui(ui);
                 }
                 Phase::Ended => {
                     if ui.add(egui::Button::new(RichText::new("議事録を保存").color(on_accent(ui))).fill(p.accent)).clicked() {
@@ -635,6 +702,7 @@ impl App {
                             self.discard();
                         }
                     }
+                    self.theme_ui(ui);
                 }
                 _ => {}
             });
@@ -646,12 +714,12 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("保存しました").color(p.accent));
                 if ui.button("議事録を開く").clicked() {
-                    open(&path);
+                    self.open(&path);
                 }
                 if ui.button("フォルダを開く").clicked()
                     && let Some(d) = path.parent()
                 {
-                    open(d);
+                    self.open(d);
                 }
             });
         }
@@ -664,7 +732,7 @@ impl App {
             } else if self.claude_on() {
                 RichText::new("会話が進むと、ここに表示します").color(p.sub)
             } else {
-                RichText::new("Claudeによる整理がオフです。会議を始める前の画面で設定できます").color(p.sub)
+                RichText::new("Claudeによる整理がオフです。右の欄の「Claudeを使う」で始められます").color(p.sub)
             };
             ui.add(egui::Label::new(text).wrap());
         });
@@ -686,25 +754,36 @@ impl App {
             let mut edited = false;
             let mut prev = None;
             for i in from..n {
-                let (speaker, start) = (self.meeting.utterances[i].speaker, self.meeting.utterances[i].start_ms);
-                if prev != Some(speaker) {
-                    prev = Some(speaker);
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let name = self.meeting.speaker_label(speaker);
-                        let l = egui::Label::new(RichText::new(name).strong().color(speaker_color(ui, speaker))).sense(egui::Sense::click());
-                        if ui.add(l).on_hover_text("名前を変更").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            open = Some(speaker);
-                        }
-                        ui.label(RichText::new(clock(start)).small().color(p.sub));
-                    });
+                let (id, speaker, start) = (self.meeting.utterances[i].id, self.meeting.utterances[i].speaker, self.meeting.utterances[i].start_ms);
+                let first = prev != Some(speaker);
+                prev = Some(speaker);
+                let w = ui.available_width();
+                if let Some((_, h)) = self.heights.get(&id).filter(|x| x.0 == w)
+                    && !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, vec2(w, *h)))
+                {
+                    ui.allocate_space(vec2(w, *h));
+                    continue;
                 }
-                let u = &mut self.meeting.utterances[i];
-                if live {
-                    ui.add(egui::Label::new(RichText::new(&u.text).line_height(Some(23.0))).wrap());
-                } else {
-                    edited |= plain_edit(ui, &mut u.text).changed();
-                }
+                let r = ui.push_id(id, |ui| {
+                    if first {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let name = self.meeting.speaker_label(speaker);
+                            let l = egui::Label::new(RichText::new(name).strong().color(speaker_color(ui, speaker))).sense(egui::Sense::click());
+                            if ui.add(l).on_hover_text("名前を変更").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                open = Some(speaker);
+                            }
+                            ui.label(RichText::new(clock(start)).small().color(p.sub));
+                        });
+                    }
+                    let u = &mut self.meeting.utterances[i];
+                    if live {
+                        ui.add(egui::Label::new(RichText::new(&u.text).line_height(Some(23.0))).wrap());
+                    } else {
+                        edited |= plain_edit(ui, &mut u.text).changed();
+                    }
+                });
+                self.heights.insert(id, (w, r.response.rect.height()));
             }
             for (i, (start, t)) in self.partial.iter().enumerate().filter(|x| !x.1.1.is_empty()) {
                 ui.add_space(6.0);
@@ -727,13 +806,23 @@ impl App {
 
     fn board_ui(&mut self, ui: &mut Ui) {
         let p = palette(ui);
+        // 長い文でもボタンを押し出さないよう、ボタンとは別の行に出す。
+        if let Some((e, retry)) = self.claude_error.as_ref().filter(|_| !self.inflight) {
+            let t = if *retry { format!("{e}(自動で再試行します)") } else { e.clone() };
+            ui.add(egui::Label::new(RichText::new(t).color(p.warn)).wrap());
+        }
         ui.horizontal(|ui| {
             if self.inflight {
                 ui.spinner();
                 ui.label(RichText::new(if self.phase == Phase::Ended { "議事録を仕上げています…" } else { "整理しています…" }).color(p.sub));
-            } else if let Some((e, retry)) = &self.claude_error {
-                let t = if *retry { format!("{e}(自動で再試行します)") } else { e.clone() };
-                ui.add(egui::Label::new(RichText::new(t).color(p.warn)).wrap());
+            }
+            // 会議中にキーやモデルの誤りが分かっても、会議をやめずに直せるようにする。
+            if !self.claude_on() {
+                if ui.button("Claudeを使う").clicked() {
+                    self.dialog = Some(if self.settings.claude { Dialog::Key(Default::default()) } else { Dialog::Consent });
+                }
+            } else if self.claude_error.as_ref().is_some_and(|e| !e.1) && ui.button("設定を直す").clicked() {
+                self.dialog = Some(Dialog::Key(Default::default()));
             }
             if self.claude_on() && !self.inflight && !self.meeting.utterances.is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -769,10 +858,13 @@ impl App {
             if head(ui, &p, "ネクストアクション", a.actions.iter().filter(|x| !x.done).count()) {
                 a.actions.push(Action { id: new_id("a"), ..Default::default() });
                 locked.insert(a.actions.last().unwrap().id.clone());
+                changed = true;
             }
             for x in &mut a.actions {
-                let c = row(ui, Some(&mut x.done), &mut x.task, || gone.push((x.id.clone(), String::new())));
-                let c2 = ui
+                // 入力中に整理結果が更新されて行が動いても、カーソルが別の項目へ移らないよう、項目ごとにIDを固定する。
+                let key = ("action", x.id.clone());
+                let c = ui.push_id(&key, |ui| row(ui, Some(&mut x.done), &mut x.task, || gone.push((x.id.clone(), String::new())))).inner;
+                let c2 = ui.push_id((&key, "detail"), |ui| ui
                     .horizontal(|ui| {
                         ui.add_space(30.0);
                         ui.label(RichText::new("担当").small().color(p.sub));
@@ -781,7 +873,7 @@ impl App {
                         ui.label(RichText::new("期限").small().color(p.sub));
                         c | named(ui.add(TextEdit::singleline(&mut x.due).hint_text("未定").desired_width(w - 20.0)), "期限の編集").changed()
                     })
-                    .inner;
+                    .inner).inner;
                 if c || c2 {
                     locked.insert(x.id.clone());
                     changed = true;
@@ -790,9 +882,10 @@ impl App {
             if head(ui, &p, "決定事項", a.decisions.len()) {
                 a.decisions.push(Decision { id: new_id("d"), ..Default::default() });
                 locked.insert(a.decisions.last().unwrap().id.clone());
+                changed = true;
             }
             for x in &mut a.decisions {
-                if row(ui, None, &mut x.text, || gone.push((x.id.clone(), String::new()))) {
+                if ui.push_id(("decision", x.id.clone()), |ui| row(ui, None, &mut x.text, || gone.push((x.id.clone(), String::new())))).inner {
                     locked.insert(x.id.clone());
                     changed = true;
                 }
@@ -800,9 +893,10 @@ impl App {
             if head(ui, &p, "不明点・確認事項", a.questions.iter().filter(|x| !x.resolved).count()) {
                 a.questions.push(Question { id: new_id("q"), ..Default::default() });
                 locked.insert(a.questions.last().unwrap().id.clone());
+                changed = true;
             }
             for x in &mut a.questions {
-                if row(ui, Some(&mut x.resolved), &mut x.text, || gone.push((x.id.clone(), String::new()))) {
+                if ui.push_id(("question", x.id.clone()), |ui| row(ui, Some(&mut x.resolved), &mut x.text, || gone.push((x.id.clone(), String::new())))).inner {
                     locked.insert(x.id.clone());
                     changed = true;
                 }
@@ -846,6 +940,10 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.dialog.take() else { return };
+        // 名前の入力中に、その話者がほかの人にまとめられることがある。
+        if let Dialog::Speaker { id, .. } = &mut d {
+            *id = self.resolve(*id);
+        }
         let mut keep = true;
         let r = egui::Modal::new(egui::Id::unique("dialog")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(20)).show(ctx, |ui| {
             ui.set_width(440.0);
@@ -862,11 +960,10 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             for o in others {
                                 if ui.button(self.meeting.speaker_label(o)).clicked() {
-                                    self.meeting.merge_speaker(*id, o);
+                                    self.merge(*id, o);
                                     if let Some(e) = &self.engine {
                                         let _ = e.commands.send(Command::Merge(*id, o));
                                     }
-                                    self.touch();
                                     keep = false;
                                 }
                             }
@@ -875,11 +972,8 @@ impl App {
                     buttons(ui, |ui| {
                         if primary(ui, &p, "決定") || enter {
                             let n = name.trim().to_string();
-                            if n.is_empty() {
-                                self.meeting.names.remove(id);
-                            } else {
-                                self.meeting.names.insert(*id, crate::model::SpeakerName { name: n, manual: true });
-                            }
+                            // 空欄で決定したときは「参加者A」などに戻し、Claudeの推定でも上書きしない。
+                            self.meeting.names.insert(*id, crate::model::SpeakerName { name: n, manual: true });
                             self.touch();
                             keep = false;
                         }
@@ -895,6 +989,9 @@ impl App {
                         if primary(ui, &p, "確認して有効にする") {
                             self.settings.claude = true;
                             keep = false;
+                            if !self.has_key && self.phase != Phase::Setup {
+                                self.dialog = Some(Dialog::Key(Default::default()));
+                            }
                         }
                         keep &= !ui.button("やめる").clicked();
                     });
@@ -903,9 +1000,19 @@ impl App {
                     ui.heading("Claude APIキー");
                     ui.label(RichText::new("Claude Consoleで発行したキーを貼り付けます。Windowsの資格情報マネージャーに保存し、ファイルには書きません。").color(p.sub));
                     named(ui.add(TextEdit::singleline(&mut **k).password(true).hint_text("sk-ant-…").desired_width(f32::INFINITY)), "APIキーの入力");
+                    if self.has_key {
+                        ui.label(RichText::new("登録済みです。キーを変えないときは空欄のまま保存します。").small().color(p.sub));
+                    }
+                    if self.phase != Phase::Setup {
+                        ui.horizontal(|ui| {
+                            ui.label("モデル");
+                            model_combo(ui, &mut self.settings.claude_model);
+                        });
+                    }
                     buttons(ui, |ui| {
                         if primary(ui, &p, "保存") {
-                            match secret::save(k) {
+                            let r = if self.has_key && k.trim().is_empty() { Ok(()) } else { secret::save(k) };
+                            match r {
                                 Ok(()) => {
                                     self.has_key = true;
                                     self.claude_error = None;
@@ -958,6 +1065,7 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.apply_theme(ctx);
         self.poll(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             let d = match self.phase {
@@ -968,6 +1076,9 @@ impl eframe::App for App {
             if d.is_some() {
                 self.dialog = d;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                // 最小化したまま閉じようとしたときも、確認が見えるようにする。
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
         if self.quitting {
@@ -1110,6 +1221,158 @@ fn primary(ui: &mut Ui, p: &Palette, t: &str) -> bool {
     ui.add(egui::Button::new(RichText::new(t).color(on_accent(ui))).fill(p.accent).stroke(Stroke::NONE)).clicked()
 }
 
-fn open(p: &std::path::Path) {
-    let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+fn model_combo(ui: &mut Ui, m: &mut String) {
+    let name = MODELS.iter().find(|x| x.0 == *m).map_or("", |x| x.1);
+    let r = egui::ComboBox::from_id_salt("model").selected_text(name).width(220.0).show_ui(ui, |ui| {
+        for (id, label) in MODELS {
+            ui.selectable_value(m, id.to_string(), label);
+        }
+    });
+    named(r.response, "Claudeのモデル");
+}
+
+/// 選んだデバイスが今つながっていればそのID。なければ None(既定のデバイス)。
+fn connected(sel: &Option<String>, list: &[DeviceInfo]) -> Option<String> {
+    sel.clone().filter(|s| list.iter().any(|d| d.id == *s))
+}
+
+/// 既定のアプリで開く。explorer.exe に渡す方法は、名前にカンマがあると開けない。
+fn shell_open(p: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let null = std::ptr::null();
+    // SAFETY: w は0で終わり、呼び出しが終わるまで有効。ほかの引数は省略を表すnull。
+    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), null, w.as_ptr(), null, null, SW_SHOWNORMAL) };
+    r as usize > 32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Analysis, SpeakerName, Utterance};
+    use crossbeam_channel::Sender;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    /// 録音中の状態にしたアプリ。
+    fn live(name: &str) -> (App, Sender<Event>, PathBuf) {
+        let d = std::env::temp_dir().join(format!("re-otomoji-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut a = App::new(&egui::Context::default(), Store::at(d.clone()).unwrap()).unwrap();
+        let (e, tx) = Engine::fake();
+        a.reset_meeting();
+        a.engine = Some(e);
+        a.phase = Phase::Live;
+        (a, tx, d)
+    }
+    fn say(id: u64, speaker: SpeakerId) -> Event {
+        Event::Final(Utterance { id, source: Source::Pc, speaker, start_ms: id * 1000, end_ms: id * 1000 + 900, text: format!("発言{id}") })
+    }
+    fn action(id: &str) -> Action {
+        Action { id: id.into(), task: id.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn late_speech_follows_a_merge() {
+        let (mut a, tx, d) = live("merge");
+        let ctx = egui::Context::default();
+        tx.send(say(1, 1)).unwrap();
+        tx.send(say(2, 2)).unwrap();
+        a.poll(&ctx);
+        a.meeting.names.insert(2, SpeakerName { name: "佐藤".into(), manual: true });
+        a.merge(2, 1);
+        // まとめる前に認識が始まっていた発言
+        tx.send(say(3, 2)).unwrap();
+        a.poll(&ctx);
+        assert_eq!(a.meeting.speakers(), [1]);
+        assert_eq!(a.meeting.speaker_label(1), "佐藤");
+        // 互いにまとめ合っても止まらない
+        a.merge(1, 2);
+        assert_eq!(a.resolve(2), 1);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn finishing_clears_live_state() {
+        let (mut a, tx, d) = live("finish");
+        let ctx = egui::Context::default();
+        a.dialog = Some(Dialog::Quit);
+        tx.send(say(1, 1)).unwrap();
+        tx.send(Event::Status(Source::Pc, Some("再接続を待っています".into()))).unwrap();
+        tx.send(Event::Partial { source: Source::Pc, start_ms: 0, text: "途中".into() }).unwrap();
+        a.poll(&ctx);
+        assert!(a.device_status[1].is_some());
+        a.end();
+        assert!(a.phase == Phase::Ending);
+        tx.send(Event::Finished).unwrap();
+        a.poll(&ctx);
+        assert!(a.phase == Phase::Ended && a.engine.is_none() && a.dialog.is_none());
+        assert!(a.device_status.iter().all(|s| s.is_none()) && a.partial.iter().all(|p| p.1.is_empty()));
+        assert!(a.meeting.ended_at.is_some() && a.unsaved);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn meeting_can_be_saved_when_recognition_dies() {
+        let (mut a, tx, d) = live("dead");
+        let ctx = egui::Context::default();
+        tx.send(say(1, 1)).unwrap();
+        a.poll(&ctx);
+        assert!(a.phase == Phase::Live);
+        // Finished を送らずに認識スレッドが終わる
+        a.engine.as_ref().unwrap().stop();
+        std::thread::sleep(Duration::from_millis(100));
+        a.poll(&ctx);
+        assert!(a.phase == Phase::Ended && a.notice.is_some());
+        assert_eq!(a.meeting.utterances.len(), 1);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn typing_stays_on_the_same_item_when_the_board_updates() {
+        let (mut a, _tx, d) = live("focus");
+        a.meeting.analysis.actions = vec![action("a1"), action("a2")];
+        let mut h = Harness::builder().allow_missing_glyphs().build_ui_state(|ui, a: &mut App| a.board_ui(ui), a);
+        h.run_steps(2);
+        h.get_all_by_label("担当者").nth(1).unwrap().focus();
+        h.run_steps(2);
+        // 入力中に、上へ項目が増え、並びも変わる
+        h.state_mut().meeting.apply_analysis(Analysis { actions: vec![action("a9"), action("a2"), action("a1")], ..Default::default() });
+        h.run_steps(2);
+        h.get_all_by_label("担当者").nth(1).unwrap().type_text("佐藤");
+        h.run_steps(2);
+        let got: Vec<_> = h.state().meeting.analysis.actions.iter().map(|x| (x.id.as_str(), x.assignee.as_str())).collect();
+        assert_eq!(got, [("a9", ""), ("a2", "佐藤"), ("a1", "")]);
+        assert!(h.state().meeting.locked.contains("a2"));
+        drop(h);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn key_error_can_be_fixed_during_the_meeting() {
+        let (mut a, tx, d) = live("key");
+        tx.send(say(1, 1)).unwrap();
+        a.poll(&egui::Context::default());
+        (a.settings.claude, a.has_key) = (true, true);
+        a.claude_error = Some(("長い説明".repeat(40), false));
+        let mut h = Harness::builder().with_size(vec2(320.0, 500.0)).allow_missing_glyphs().build_ui_state(|ui, a: &mut App| a.board_ui(ui), a);
+        h.run_steps(2);
+        for b in ["設定を直す", "今すぐ更新"] {
+            let r = h.get_by_label(b).rect();
+            assert!(r.left() >= 0.0 && r.right() <= 320.0 && r.bottom() <= 500.0, "{b} {r:?}");
+        }
+        h.get_by_label("設定を直す").click();
+        h.run_steps(2);
+        assert!(matches!(h.state().dialog, Some(Dialog::Key(_))));
+        drop(h);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn unplugged_device_falls_back_but_stays_selected() {
+        let list = [DeviceInfo { id: "x".into(), name: "X".into() }];
+        assert_eq!(connected(&Some("x".into()), &list), Some("x".into()));
+        assert_eq!(connected(&Some("gone".into()), &list), None);
+        assert_eq!(connected(&None, &list), None);
+    }
 }

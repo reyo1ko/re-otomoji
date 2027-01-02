@@ -49,13 +49,34 @@ pub fn devices(source: Source) -> Result<Vec<DeviceInfo>> {
         let list = DeviceEnumerator::new()?.get_device_collection(direction(source))?;
         let mut out = vec![];
         for i in 0..list.get_nbr_devices()? {
-            let d = list.get_device_at_index(i)?;
-            out.push(DeviceInfo { id: d.get_id()?, name: d.get_friendlyname()? });
+            // 情報を読めないデバイスが1つあっても、残りは選べるようにする。
+            let Ok(d) = list.get_device_at_index(i) else { continue };
+            if let (Ok(id), Ok(name)) = (d.get_id(), d.get_friendlyname()) {
+                out.push(DeviceInfo { id, name });
+            }
         }
         Ok(out)
     })
     .join()
     .map_err(|_| anyhow::anyhow!("デバイス一覧の取得に失敗しました"))?
+}
+
+/// 録音スレッドから渡す音。
+pub enum Sound<'a> {
+    Samples(&'a [f32]),
+    /// 音のない時間(サンプル数)。
+    Gap(u64),
+}
+
+/// これより長い途切れ(PCのスリープなど)は、無音を作らずに時刻だけ進める。
+const LONG_GAP: u64 = RATE as u64 * 5;
+
+/// 録音中はPCが自動でスリープしないようにする。画面が消えるのは妨げない。
+/// Windowsの仕様で、設定したスレッドが終わると元に戻る。
+fn keep_awake() {
+    use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+    // SAFETY: 引数は定数だけで、メモリを扱わない。
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
 }
 
 struct Stream {
@@ -98,10 +119,11 @@ pub fn capture(
     device: Option<String>,
     ctl: Arc<Control>,
     origin: Instant,
-    mut sink: impl FnMut(&[f32]),
+    mut sink: impl FnMut(Sound),
     status: impl Fn(Option<String>),
 ) -> Result<()> {
     windows_core::init_mta().context("COMの初期化に失敗しました")?;
+    keep_awake();
     let mut stream: Option<Stream> = None;
     let mut produced: u64 = 0;
     let mut bytes: VecDeque<u8> = VecDeque::new();
@@ -145,7 +167,11 @@ pub fn capture(
         samples.clear();
         let whole = bytes.len() / 4 * 4;
         let raw: Vec<u8> = bytes.drain(..whole).collect();
-        samples.extend(raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
+        samples.extend(raw.as_chunks::<4>().0.iter().map(|b| {
+            // 壊れた値が1つでも混ざると、以後の音声検出が働かなくなる。
+            let v = f32::from_le_bytes(*b);
+            if v.is_finite() { v } else { 0.0 }
+        }));
         let peak = samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         ctl.set_level(source, peak.max(ctl.level(source) * 0.8));
         if ctl.paused.load(Relaxed) {
@@ -155,14 +181,37 @@ pub fn capture(
         let missing = expected.saturating_sub(produced + samples.len() as u64);
         if missing > RATE as u64 / 4 {
             // 不足分は今届いた音より前の時間なので、先に無音を渡す。
-            sink(&vec![0.0; (missing - RATE as u64 / 20) as usize]);
-            produced += missing - RATE as u64 / 20;
+            let fill = missing - RATE as u64 / 20;
+            let (silent, gap) = split_gap(fill);
+            sink(Sound::Samples(&vec![0.0; silent as usize]));
+            if gap > 0 {
+                sink(Sound::Gap(gap));
+            }
+            produced += fill;
         }
         if !samples.is_empty() {
-            sink(&samples);
+            sink(Sound::Samples(&samples));
             produced += samples.len() as u64;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
+}
+
+/// 足りない時間を、無音として渡す分と、時刻だけ進める分に分ける。
+/// 長い途切れでも1秒は無音を渡し、話の途中だった発言を終わらせる。
+fn split_gap(fill: u64) -> (u64, u64) {
+    if fill > LONG_GAP { (RATE as u64, fill - RATE as u64) } else { (fill, 0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hours_of_sleep_do_not_become_hours_of_silence() {
+        let (hour, sec) = (RATE as u64 * 3600, RATE as u64);
+        assert_eq!(split_gap(sec * 2), (sec * 2, 0));
+        assert_eq!(split_gap(hour * 8), (sec, hour * 8 - sec));
+    }
 }

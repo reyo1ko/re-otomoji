@@ -61,6 +61,16 @@ fn setup_asks_before_sending_to_claude() {
     let mut h = harness(s);
     h.run_steps(3);
     shot(&mut h, "setup");
+    assert!(!h.ctx.global_style().visuals.dark_mode, "既定はホワイト");
+    h.get_by_label("ダークにする").click();
+    h.run_steps(3);
+    assert!(h.ctx.global_style().visuals.dark_mode);
+    shot(&mut h, "setup_dark");
+    let saved = std::fs::read_to_string(d.join("settings.json")).unwrap();
+    assert!(saved.contains("\"theme\": \"Dark\""), "次に開いたときも同じ色にする");
+    h.get_by_label("ホワイトにする").click();
+    h.run_steps(3);
+    assert!(!h.ctx.global_style().visuals.dark_mode);
     h.get_by_label_contains("Claudeで整理する").click();
     h.run_steps(3);
     shot(&mut h, "consent");
@@ -106,7 +116,8 @@ fn recovered_meeting_can_be_edited_and_saved() {
     let f = std::fs::read_dir(&out).unwrap().next().unwrap().unwrap().path();
     let html = std::fs::read_to_string(&f).unwrap();
     assert!(html.contains("花子") && html.contains("ブースは6メートル四方にする"));
-    assert!(!d.join("meeting.recovery").exists(), "保存後は自動保存データを残さない");
+    let left = std::fs::read_dir(&d).unwrap().flatten().any(|f| f.path().extension().is_some_and(|e| e == "recovery"));
+    assert!(!left, "保存後は自動保存データを残さない");
     if let Some(s) = std::env::var_os("UI_SHOTS") {
         std::fs::copy(&f, std::path::Path::new(&s).join("minutes.html")).unwrap();
     }

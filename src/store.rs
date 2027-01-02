@@ -14,9 +14,18 @@ pub enum Mode {
     InPerson,
 }
 
+/// 画面の色。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Theme {
+    #[default]
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub theme: Theme,
     pub mode: Mode,
     /// None は「Windowsの既定のデバイス」。
     pub mic: Option<String>,
@@ -35,6 +44,7 @@ impl Default for Settings {
     fn default() -> Self {
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
         Self {
+            theme: Theme::Light,
             mode: Mode::Online,
             mic: None,
             pc: None,
@@ -87,21 +97,39 @@ impl Store {
         write_atomic(&self.dir.join("settings.json"), &serde_json::to_vec_pretty(s)?)
     }
 
-    fn recovery(&self) -> PathBuf {
-        self.dir.join("meeting.recovery")
+    /// 会議ごとに別のファイルへ保存する。未保存の会議を残したまま次の会議を始めても、上書きしない。
+    fn recovery(&self, m: &Meeting) -> PathBuf {
+        self.dir.join(format!("meeting-{}.recovery", m.started_at.timestamp_millis()))
     }
 
     pub fn save_recovery(&self, m: &Meeting) -> Result<()> {
-        write_atomic(&self.recovery(), &dpapi::protect(&serde_json::to_vec(m)?)?)
+        write_atomic(&self.recovery(m), &dpapi::protect(&serde_json::to_vec(m)?)?)
     }
 
-    pub fn load_recovery(&self) -> Option<Meeting> {
-        let m: Meeting = serde_json::from_slice(&dpapi::unprotect(&std::fs::read(self.recovery()).ok()?).ok()?).ok()?;
-        (!m.utterances.is_empty()).then_some(m)
+    /// 保存されずに残っている会議。古い順。
+    pub fn load_recoveries(&self) -> Vec<Meeting> {
+        let read = |p: &Path| -> Option<Meeting> { serde_json::from_slice(&dpapi::unprotect(&std::fs::read(p).ok()?).ok()?).ok() };
+        let mut v = vec![];
+        for p in std::fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|e| e.path()) {
+            if p.extension().is_none_or(|e| e != "recovery") {
+                continue;
+            }
+            let Some(m) = read(&p) else { continue };
+            // 最初の版の meeting.recovery は、会議ごとの名前に直す。
+            let want = self.recovery(&m);
+            if p != want {
+                let _ = std::fs::rename(&p, &want);
+            }
+            if !m.utterances.is_empty() {
+                v.push(m);
+            }
+        }
+        v.sort_by_key(|m| m.started_at);
+        v
     }
 
-    pub fn clear_recovery(&self) -> Result<()> {
-        match std::fs::remove_file(self.recovery()) {
+    pub fn clear_recovery(&self, m: &Meeting) -> Result<()> {
+        match std::fs::remove_file(self.recovery(m)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
@@ -167,15 +195,24 @@ mod tests {
     fn recovery_is_encrypted_and_restores() {
         let s = temp("rec");
         let mut m = Meeting::new();
-        assert!(s.load_recovery().is_none());
+        assert!(s.load_recoveries().is_empty());
         m.insert(Utterance { id: 1, source: Source::Mic, speaker: 0, start_ms: 0, end_ms: 9, text: "極秘の予算".into() });
         s.save_recovery(&m).unwrap();
-        let raw = std::fs::read(s.recovery()).unwrap();
+        let raw = std::fs::read(s.recovery(&m)).unwrap();
         assert!(!raw.windows(6).any(|w| w == "極秘".as_bytes()));
-        assert_eq!(s.load_recovery().unwrap(), m);
-        s.clear_recovery().unwrap();
-        s.clear_recovery().unwrap();
-        assert!(s.load_recovery().is_none());
+        assert_eq!(s.load_recoveries(), [m.clone()]);
+        // 次の会議を自動保存しても、前の会議は残る。
+        let mut next = m.clone();
+        next.started_at += chrono::Duration::hours(1);
+        s.save_recovery(&next).unwrap();
+        assert_eq!(s.load_recoveries(), [m.clone(), next.clone()]);
+        s.clear_recovery(&next).unwrap();
+        s.clear_recovery(&next).unwrap();
+        // 最初の版のファイル名も読める。
+        std::fs::rename(s.recovery(&m), s.dir.join("meeting.recovery")).unwrap();
+        assert_eq!(s.load_recoveries(), [m.clone()]);
+        s.clear_recovery(&m).unwrap();
+        assert!(s.load_recoveries().is_empty());
         std::fs::remove_dir_all(&s.dir).unwrap();
     }
 
@@ -183,6 +220,7 @@ mod tests {
     fn broken_or_hostile_settings_fall_back() {
         let s = temp("set");
         std::fs::write(s.dir.join("settings.json"), b"{broken").unwrap();
+        assert_eq!(s.settings().theme, Theme::Light);
         assert!(!s.settings().claude, "既定ではClaudeへ送らない");
         std::fs::write(s.dir.join("settings.json"), br#"{"claude_model":"evil","interval_secs":0}"#).unwrap();
         let v = s.settings();

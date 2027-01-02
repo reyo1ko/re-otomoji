@@ -11,7 +11,15 @@ use anthropic::{
     },
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use std::{collections::BTreeSet, fmt::Write, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fmt::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 use zeroize::Zeroizing;
 
 /// 選べるモデル。先頭が既定。
@@ -42,7 +50,7 @@ const SYSTEM: &str = "\
 - speaker_names: 名乗り、または呼びかけに本人が応じたことで、話者の名前が分かる場合だけ入れます。話題に出ただけの人名は入れません。speaker は話者IDの数字です。
 - 各項目は簡潔に書きます。
 - 前回の整理結果と同じ項目には同じ id を使い続けてください。新しい項目には、まだ使われていない短い id(t1、d1、q1、a1 など)を付けます。
-- 「利用者が確定した項目」は変更しないでください。「利用者が削除した項目」と同じ内容は、別の id でも出さないでください。";
+- 「利用者が確定した項目」は変更しないでください。「利用者が削除した項目」と同じ内容は、別の id でも出さないでください。削除した項目の id を、新しい項目に使い回さないでください。";
 
 pub struct Request {
     pub key: Zeroizing<String>,
@@ -70,12 +78,16 @@ pub struct Failure {
 pub struct Analyzer {
     pub requests: Sender<Request>,
     pub replies: Receiver<Reply>,
+    /// いま開いている会議の番号。変わると、前の会議の送信を途中でやめる。
+    pub current: Arc<AtomicU64>,
 }
 
 impl Analyzer {
     pub fn spawn(notify: impl Fn() + Send + 'static) -> Self {
         let (requests, rx) = unbounded::<Request>();
         let (tx, replies) = unbounded();
+        let current = Arc::new(AtomicU64::new(0));
+        let now = current.clone();
         std::thread::Builder::new()
             .name("claude".into())
             .spawn(move || {
@@ -83,12 +95,20 @@ impl Analyzer {
                 let mut chunks = Chunks::default();
                 let mut generation = None;
                 for r in rx {
+                    if now.load(Relaxed) != r.generation {
+                        continue;
+                    }
                     if generation != Some(r.generation) {
                         chunks = Chunks::default();
                         generation = Some(r.generation);
                     }
                     let result = match Client::new(r.key.as_str()) {
-                        Ok(c) => rt.block_on(analyze(&c, &r, &mut chunks)),
+                        Ok(c) => rt.block_on(async {
+                            tokio::select! {
+                                v = analyze(&c, &r, &mut chunks) => v,
+                                _ = changed(&now, r.generation) => Err(fail("中止しました", false)),
+                            }
+                        }),
                         Err(_) => Err(fail("APIキーの形式が正しくありません", false)),
                     };
                     if tx.send(Reply { generation: r.generation, last: r.last, result }).is_err() {
@@ -98,7 +118,13 @@ impl Analyzer {
                 }
             })
             .expect("thread");
-        Self { requests, replies }
+        Self { requests, replies, current }
+    }
+}
+
+async fn changed(now: &AtomicU64, generation: u64) {
+    while now.load(Relaxed) == generation {
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
@@ -143,7 +169,7 @@ fn instructions(m: &Meeting, last: bool) -> String {
     let week = ["日", "月", "火", "水", "木", "金", "土"];
     let wd = week[chrono::Datelike::weekday(&m.started_at).num_days_from_sunday() as usize];
     let mut s = format!("</transcript>\n\n会議日: {}({wd})\n", m.started_at.format("%Y-%m-%d"));
-    let names: Vec<_> = m.names.iter().filter(|n| n.1.manual).map(|(i, n)| format!("S{i}={}", n.name)).collect();
+    let names: Vec<_> = m.names.iter().filter(|n| n.1.manual && !n.1.name.is_empty()).map(|(i, n)| format!("S{i}={}", n.name)).collect();
     if !names.is_empty() {
         let _ = writeln!(s, "利用者が入力した話者名: {}", safe(names.join("、")));
     }
@@ -154,7 +180,7 @@ fn instructions(m: &Meeting, last: bool) -> String {
         let _ = writeln!(s, "利用者が確定した項目: {}", m.locked.iter().cloned().collect::<Vec<_>>().join(", "));
     }
     if !m.removed.is_empty() {
-        let _ = writeln!(s, "利用者が削除した項目: {}", safe(m.removed.values().cloned().collect::<Vec<_>>().join(" / ")));
+        let _ = writeln!(s, "利用者が削除した項目: {}", safe(m.removed.iter().map(|(id, t)| format!("{id}={t}")).collect::<Vec<_>>().join(" / ")));
     }
     s.push_str(if last {
         "\n会議は終了しました。全文を読み直し、議事録として仕上げてください。漏れ、重複、誤った確定がないか確認し、summary には参加していない人にも経緯と結論が伝わる要約を書いてください。next_action には会議後に最初にすべきことを書いてください。"
@@ -198,6 +224,9 @@ async fn analyze(client: &Client, r: &Request, chunks: &mut Chunks) -> Result<An
     let m = tokio::time::timeout(limit, run).await.map_err(|_| fail("Claudeの応答が時間内に届きませんでした", true))??;
     match m.stop_reason {
         Some(BetaStopReason::Refusal) => return Err(fail("Claudeがこの内容の処理を断りました", true)),
+        Some(BetaStopReason::ModelContextWindowExceeded) => return Err(fail("会議が長すぎて、選択中のモデルでは処理できません", false)),
+        // 形式の崩れた応答は、読めたように見えても使わない。
+        Some(BetaStopReason::SchemaEnforcementFailed) => return Err(fail("Claudeの応答の形式が崩れていました", true)),
         Some(BetaStopReason::MaxTokens) => return Err(fail("Claudeの応答が長すぎて途中で切れました", true)),
         _ => {}
     }
@@ -287,6 +316,20 @@ mod tests {
         api.push_message_stream(BetaMessage::mock(serde_json::to_string(&want).unwrap()));
         let got = analyze(&api.client(), &request(MODELS[0].0, &["予算の件です"]), &mut Chunks::default()).await;
         assert_eq!(got, Ok(want));
+    }
+
+    #[test]
+    fn deleted_ids_are_not_reused() {
+        let mut r = request(MODELS[0].0, &["x"]);
+        r.meeting.removed.insert("a2".into(), "資料を送る".into());
+        assert!(instructions(&r.meeting, false).contains("a2=資料を送る"));
+    }
+
+    #[tokio::test]
+    async fn sending_stops_when_the_meeting_changes() {
+        let now = AtomicU64::new(2);
+        tokio::time::timeout(Duration::from_secs(1), changed(&now, 1)).await.expect("前の会議の送信はすぐやめる");
+        assert!(tokio::time::timeout(Duration::from_millis(300), changed(&now, 2)).await.is_err());
     }
 
     #[test]

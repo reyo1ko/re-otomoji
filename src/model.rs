@@ -157,7 +157,13 @@ impl Meeting {
                 u.speaker = to;
             }
         }
-        self.names.remove(&from);
+        // 名前が片方にしかなければ引き継ぐ。利用者が入力した名前は推定より優先する。
+        if let Some(f) = self.names.remove(&from) {
+            let t = self.names.entry(to).or_default();
+            if !f.name.is_empty() && (t.name.is_empty() || (f.manual && !t.manual)) {
+                *t = f;
+            }
+        }
     }
 
     /// Claudeの新しい結果を取り込む。利用者が触った項目は利用者の内容を残す。
@@ -282,6 +288,24 @@ mod tests {
         assert_eq!(t, ["新", "利用者が直した内容"]);
         assert_eq!(m.speaker_label(1), "佐藤");
         assert!(!m.names.contains_key(&9));
+    }
+
+    #[test]
+    fn merging_keeps_the_entered_name() {
+        let name = |n: &str, manual| SpeakerName { name: n.into(), manual };
+        let mut m = Meeting::new();
+        m.insert(utt(1, 1, 0));
+        m.insert(utt(2, 2, 1000));
+        m.names.insert(2, name("佐藤", true));
+        m.names.insert(1, name("田中", false));
+        m.merge_speaker(2, 1);
+        assert_eq!(m.speaker_label(1), "佐藤");
+        m.names.insert(4, name("", true));
+        m.merge_speaker(4, 1);
+        assert_eq!(m.speaker_label(1), "佐藤");
+        m.names.insert(3, name("鈴木", false));
+        m.merge_speaker(3, 1);
+        assert_eq!(m.speaker_label(1), "佐藤");
     }
 
     #[test]

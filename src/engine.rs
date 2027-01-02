@@ -72,6 +72,16 @@ struct Shared {
     wake: Condvar,
 }
 
+impl Shared {
+    /// 音源が1つ終わった。すべて終わると認識スレッドも終わる。
+    fn close_source(&self) {
+        if let Ok(mut q) = self.q.lock() {
+            q.open_sources -= 1;
+        }
+        self.wake.notify_one();
+    }
+}
+
 /// 読み込み済みの認識モデル。読み込みに数秒かかるため、会議をまたいで使い回す。
 pub struct Recognizers {
     accurate: OfflineRecognizer,
@@ -122,9 +132,18 @@ impl Recognizers {
     }
 }
 
+/// これより短い音は無音を足して認識する。短すぎる音を渡すと、モデルの実行でアプリごと落ちるため。
+const MIN_DECODE: usize = RATE / 2;
+
 fn decode(r: &OfflineRecognizer, x: &[f32]) -> String {
     let s = r.create_stream();
-    s.accept_waveform(RATE as i32, x);
+    if x.len() < MIN_DECODE {
+        let mut padded = x.to_vec();
+        padded.resize(MIN_DECODE, 0.0);
+        s.accept_waveform(RATE as i32, &padded);
+    } else {
+        s.accept_waveform(RATE as i32, x);
+    }
     r.decode(&s);
     s.get_result().map(|r| clean(&r.text)).unwrap_or_default()
 }
@@ -153,6 +172,10 @@ fn vad(m: &Models) -> Result<VoiceActivityDetector> {
     VoiceActivityDetector::create(&c, 60.0).ok_or_else(|| anyhow!("音声検出モデルを読み込めません"))
 }
 
+/// 検出器は話が途切れるまで音をため続ける。音楽などが鳴り続けてもメモリが増え続けないよう、
+/// この長さを超えたら次の区切りで空にする。
+const VAD_LIMIT: usize = RATE * 300;
+
 /// 1つの音源の音を受け取り、発言に区切って認識待ちの列へ入れる。
 struct Feeder {
     source: Source,
@@ -160,12 +183,16 @@ struct Feeder {
     seg: Segmenter,
     pending: Vec<f32>,
     since_partial: usize,
+    /// 途切れずに続いている話の長さ。
+    voiced: usize,
     shared: Arc<Shared>,
 }
 
 impl Feeder {
     fn new(source: Source, m: &Models, shared: Arc<Shared>) -> Result<Self> {
-        Ok(Self { source, vad: vad(m)?, seg: Segmenter::new(), pending: vec![], since_partial: 0, shared })
+        // ここで失敗すると Drop が動かないので、音源の数を自分で減らす。減らさないと会議を終了できなくなる。
+        let vad = vad(m).inspect_err(|_| shared.close_source())?;
+        Ok(Self { source, vad, seg: Segmenter::new(), pending: vec![], since_partial: 0, voiced: 0, shared })
     }
 
     fn push(&mut self, x: &[f32]) {
@@ -180,8 +207,20 @@ impl Feeder {
             }
             let ev = self.seg.push(w, voiced);
             self.since_partial += WINDOW;
+            self.voiced = if voiced { self.voiced + WINDOW } else { 0 };
+            if self.voiced > VAD_LIMIT && matches!(ev, Some(Seg::Final { .. })) {
+                self.vad.reset();
+                self.voiced = 0;
+            }
             self.handle(ev);
         }
+    }
+
+    /// PCのスリープなどで長く途切れたとき、音を処理せずに時刻だけ進める。
+    fn skip(&mut self, samples: u64) {
+        let ev = self.seg.finish();
+        self.handle(ev);
+        self.seg.skip(samples);
     }
 
     fn handle(&mut self, ev: Option<Seg>) {
@@ -212,10 +251,7 @@ impl Drop for Feeder {
     fn drop(&mut self) {
         let ev = self.seg.finish();
         self.handle(ev);
-        if let Ok(mut q) = self.shared.q.lock() {
-            q.open_sources -= 1;
-        }
-        self.shared.wake.notify_one();
+        self.shared.close_source();
     }
 }
 
@@ -251,7 +287,10 @@ impl Engine {
                     notify();
                 };
                 let r = Feeder::new(source, &models, shared).and_then(|mut f| {
-                    audio::capture(source, dev, ctl, origin, |x| f.push(x), |s| send(Event::Status(source, s)))
+                    audio::capture(source, dev, ctl, origin, |x| match x {
+                        audio::Sound::Samples(x) => f.push(x),
+                        audio::Sound::Gap(n) => f.skip(n),
+                    }, |s| send(Event::Status(source, s)))
                 });
                 if let Err(e) = r {
                     send(Event::Fatal(format!("録音を続けられません: {e}")));
@@ -270,6 +309,29 @@ impl Engine {
     /// 録音を止める。残りの音声の処理が終わると `Event::Finished` が届く。
     pub fn stop(&self) {
         self.ctl.stop.store(true, Relaxed);
+    }
+
+    /// 認識スレッドが `Event::Finished` を送らずに終わったか。このままだと会議を終了できない。
+    pub fn is_dead(&self) -> bool {
+        self.threads.last().is_some_and(|t| t.is_finished()) && self.events.is_empty()
+    }
+
+    /// 録音も認識もせず、渡したイベントだけが届く。画面側のテストに使う。
+    #[cfg(test)]
+    pub fn fake() -> (Self, Sender<Event>) {
+        let (tx, events) = unbounded();
+        let (commands, _) = unbounded();
+        let t = tx.clone();
+        // 本物と同じく、止めるまで終わらないスレッドを持つ。
+        let ctl = Arc::new(Control::default());
+        let c = ctl.clone();
+        let th = std::thread::spawn(move || {
+            while !c.stop.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            drop(t);
+        });
+        (Self { ctl, events, commands, threads: vec![th] }, tx)
     }
 }
 
@@ -326,15 +388,20 @@ fn recognize(shared: &Shared, rec: &Recognizers, opt: &Options, cmd: &Receiver<C
             continue;
         }
         let text = rec.accurate(&job.samples);
-        emit(Event::Partial { source, start_ms, text: String::new() });
+        // 仮の文は、確定した文と入れ替わる瞬間まで残す。先に消すと画面がちらつく。
+        let clear = || emit(Event::Partial { source, start_ms, text: String::new() });
         if text.chars().filter(|c| c.is_alphanumeric()).count() == 0 {
+            clear();
             continue;
         }
         let id = next_id;
         next_id += 1;
         if both {
             match source {
-                Source::Mic if recent.is_echo(start_ms, end_ms, &text) => continue,
+                Source::Mic if recent.is_echo(start_ms, end_ms, &text) => {
+                    clear();
+                    continue;
+                }
                 Source::Mic => recent.add_mic(id, start_ms, end_ms, &text),
                 Source::Pc => {
                     for dup in recent.add_pc(start_ms, end_ms, &text) {
@@ -352,6 +419,7 @@ fn recognize(shared: &Shared, rec: &Recognizers, opt: &Options, cmd: &Receiver<C
             }
             a.speaker
         };
+        clear();
         emit(Event::Final(Utterance { id, source, speaker, start_ms, end_ms, text }));
     }
 }

@@ -35,7 +35,11 @@ pub fn title(m: &Meeting) -> String {
 }
 
 pub fn render(m: &Meeting) -> String {
-    let a = &m.analysis;
+    // 「追加」を押したまま書かれなかった空の項目は載せない。
+    let mut a = m.analysis.clone();
+    a.actions.retain(|x| !x.task.trim().is_empty());
+    a.decisions.retain(|x| !x.text.trim().is_empty());
+    a.questions.retain(|x| !x.text.trim().is_empty());
     let mut h = String::new();
     let t = esc(&title(m));
     // 根拠の発言へのリンク。存在しない番号は出さない。
@@ -183,6 +187,15 @@ mod tests {
         assert!(h.contains("href=\"#u1\">00:01:01"));
         assert!(!h.contains("#u999"));
         assert!(h.contains("未定"));
+    }
+
+    #[test]
+    fn blank_items_are_left_out() {
+        let mut m = Meeting::new();
+        m.analysis.actions.push(Action { id: "a-user-1".into(), task: " ".into(), ..Default::default() });
+        m.analysis.decisions.push(Decision::default());
+        let h = render(&m);
+        assert!(!h.contains("<table>") && !h.contains("<li>"));
     }
 
     #[test]

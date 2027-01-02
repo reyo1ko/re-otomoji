@@ -49,7 +49,11 @@ impl Clusterer {
         let Some(i) = self.clusters.iter().position(|c| c.id == from) else { return };
         let f = self.clusters.remove(i);
         if let Some(t) = self.clusters.iter_mut().find(|c| c.id == to) {
-            t.sum.iter_mut().zip(&f.sum).for_each(|(a, b)| *a += b);
+            if t.sum.is_empty() {
+                t.sum = f.sum;
+            } else {
+                t.sum.iter_mut().zip(&f.sum).for_each(|(a, b)| *a += b);
+            }
             t.weight += f.weight;
         } else {
             self.clusters.push(Cluster { id: to, ..f });
